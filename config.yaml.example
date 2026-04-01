@@ -1,0 +1,74 @@
+# Granola Toolkit Configuration
+# Copy this file to config.yaml and edit to your needs.
+# See README.md for full documentation.
+
+# ---------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------
+
+# Where to save meeting files (required). Files are organized in YYYY/MM/ subdirs.
+output_dir: ~/granola-meetings
+
+# Separate folder for personal meetings (optional).
+# If not set (null), all meetings go to output_dir regardless of classification.
+personal_dir: null
+# personal_dir: ~/granola-meetings/personal
+
+# ---------------------------------------------------------------------------
+# Timezone
+# ---------------------------------------------------------------------------
+
+# Your timezone for converting meeting timestamps. Auto-detected if null.
+timezone: null
+# timezone: America/New_York
+# timezone: America/Chicago
+# timezone: America/Los_Angeles
+# timezone: Europe/London
+
+# ---------------------------------------------------------------------------
+# Meeting Classification (all optional)
+#
+# If none of these are configured, every meeting is treated as "work" and
+# saved to output_dir. Classification only matters if you set personal_dir.
+# ---------------------------------------------------------------------------
+
+# Regex patterns matched against meeting titles (case-insensitive).
+# If a title matches ANY pattern, the meeting is classified as personal.
+personal_title_patterns:
+  - "therapy"
+  - "doctor"
+  - "dentist"
+  - "personal"
+  - "family meeting"
+  - "vet\\b"
+
+# Contact names (lowercase). If a meeting's ONLY participants are from this
+# list, it's classified as personal. Work participants override this.
+personal_contacts: []
+# personal_contacts:
+#   - "jane doe"
+#   - "partner name"
+
+# Work participant names (lowercase). If ANY participant matches, the meeting
+# is classified as work -- this overrides personal_contacts.
+work_participants: []
+# work_participants:
+#   - "alice"
+#   - "bob"
+#   - "carol"
+
+# Email domains for work classification (alternative to name-based matching).
+# If a participant's email contains one of these domains, it's work.
+work_domains: []
+# work_domains:
+#   - "acme.com"
+#   - "bigcorp.io"
+
+# ---------------------------------------------------------------------------
+# Tags
+# ---------------------------------------------------------------------------
+
+# Optional tag added to all work meetings (e.g. your company name).
+# If null, work meetings just get the generic "meeting" tag.
+work_tag: null
+# work_tag: "acme"

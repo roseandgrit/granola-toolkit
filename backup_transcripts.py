@@ -9,12 +9,15 @@ Features:
 - Year/month subdirectories (YYYY/MM/)
 - YAML frontmatter with title, date, participants, tags, granola_id
 - Cross-links between transcript, notes, and chat for the same meeting
-- Optional work/personal classification by email domain
+- Work/personal classification by title patterns, contacts, and email domains
+- Notes export (v3 documentPanels + v4 notes_markdown)
+- AI chat history export
 - Dry-run mode for previewing changes
-- Auto-detects system timezone
+- Status tracking for external tool integration
+- Auto-detects Granola cache version and system timezone
 
 Configuration:
-  Set GRANOLA_OUTPUT_DIR environment variable, or edit config.yaml.
+  Edit config.yaml (created on first run) or set environment variables.
   Run with --dry-run to preview without writing files.
 """
 
@@ -32,7 +35,6 @@ import zoneinfo
 
 DEFAULT_OUTPUT_DIR = os.path.expanduser("~/granola-meetings")
 DEFAULT_TIMEZONE = None  # Auto-detect
-DEFAULT_WORK_DOMAINS = []  # e.g. ["acme.com", "bigcorp.io"]
 
 CONFIG_PATH = Path(__file__).parent / "config.yaml"
 STATUS_FILE = os.path.expanduser("~/.granola-backup-status.json")
@@ -46,7 +48,11 @@ def load_config():
         "output_dir": DEFAULT_OUTPUT_DIR,
         "personal_dir": None,
         "timezone": DEFAULT_TIMEZONE,
-        "work_domains": DEFAULT_WORK_DOMAINS,
+        "work_domains": [],
+        "personal_title_patterns": [],
+        "personal_contacts": [],
+        "work_participants": [],
+        "work_tag": None,
     }
 
     # Try loading config.yaml
@@ -64,6 +70,14 @@ def load_config():
                 config["timezone"] = file_config["timezone"]
             if "work_domains" in file_config:
                 config["work_domains"] = file_config["work_domains"] or []
+            if "personal_title_patterns" in file_config:
+                config["personal_title_patterns"] = file_config["personal_title_patterns"] or []
+            if "personal_contacts" in file_config:
+                config["personal_contacts"] = file_config["personal_contacts"] or []
+            if "work_participants" in file_config:
+                config["work_participants"] = file_config["work_participants"] or []
+            if "work_tag" in file_config and file_config["work_tag"]:
+                config["work_tag"] = file_config["work_tag"]
         except ImportError:
             # PyYAML not installed — try simple key: value parsing
             try:
@@ -81,6 +95,8 @@ def load_config():
                             config["personal_dir"] = os.path.expanduser(value)
                         elif key == "timezone" and value:
                             config["timezone"] = value
+                        elif key == "work_tag" and value and value != "null":
+                            config["work_tag"] = value
             except Exception:
                 pass
         except Exception as e:
@@ -106,11 +122,51 @@ def create_default_config():
     default_content = """# Granola Toolkit Configuration
 # See README.md for details.
 
-output_dir: ~/granola-meetings          # Where to save meeting files
-personal_dir: null                       # Separate folder for personal meetings (optional)
-timezone: America/New_York              # Your timezone (auto-detected if blank)
-work_domains: []                         # Email domains for work classification (optional)
-                                         # e.g. ["acme.com", "bigcorp.io"]
+# Where to save meeting files (required)
+output_dir: ~/granola-meetings
+
+# Separate folder for personal meetings (optional — if not set, all go to output_dir)
+personal_dir: null
+
+# Your timezone (auto-detected if blank)
+timezone: null
+
+# --------------------------------------------------------------------------
+# Meeting Classification (all optional — if none are configured, everything
+# is treated as "work" and saved to output_dir)
+# --------------------------------------------------------------------------
+
+# Regex patterns matched against meeting titles (case-insensitive).
+# If a title matches any pattern, the meeting is classified as personal.
+personal_title_patterns:
+  # - "therapy"
+  # - "doctor"
+  # - "dentist"
+  # - "personal"
+  # - "family meeting"
+
+# Contact names (lowercase). If a meeting's only participants are from this
+# list, it's classified as personal.
+personal_contacts: []
+  # - "jane doe"
+  # - "john smith"
+
+# Work participant names (lowercase). If any participant matches, the meeting
+# is classified as work — overrides personal_contacts.
+work_participants: []
+  # - "alice"
+  # - "bob"
+
+# Email domains for work classification (alternative to name-based matching).
+# If a participant's email contains one of these domains, it's work.
+work_domains: []
+  # - "acme.com"
+  # - "bigcorp.io"
+
+# Optional tag added to all work meetings (e.g. your company name).
+# If not set, work meetings just get the "meeting" tag.
+work_tag: null
+  # e.g. "acme"
 """
     try:
         with open(CONFIG_PATH, "w") as f:
@@ -132,6 +188,7 @@ def _find_granola_cache():
     )
     candidates = [f for f in glob.glob(pattern) if not f.endswith(".tmp")]
     if candidates:
+        # Pick the highest version number
         candidates.sort(reverse=True)
         return candidates[0]
     # Fallback to known path
@@ -184,29 +241,72 @@ def _read_status():
 # Meeting classification
 # ============================================================================
 
-def classify_meeting(title, participants, work_domains):
+def classify_meeting(title, participants, config):
     """
-    Classify a meeting as 'work' or 'personal' based on participant email domains.
+    Classify a meeting as 'work' or 'personal'.
 
-    If work_domains is empty, all meetings go to the main output directory.
-    If work_domains is set, meetings with participants from those domains are 'work'.
+    Classification precedence:
+    1. Title patterns — if the title matches a personal_title_patterns regex, it's personal.
+    2. Work participants — if any participant matches work_participants, it's work.
+    3. Work domains — if any participant email contains a work_domains entry, it's work.
+    4. Personal contacts — if ALL participants are in personal_contacts, it's personal.
+    5. Default — "work" (safer default; personal meetings are the exception).
+
+    If no classification lists are configured, everything defaults to "work"
+    and goes to the main output_dir.
     """
-    if not work_domains:
-        return "work"  # Default: everything goes to main output dir
+    title_lower = (title or "Untitled Meeting").lower()
 
-    # Check participant emails for work domains
+    personal_title_patterns = config.get("personal_title_patterns", [])
+    personal_contacts = config.get("personal_contacts", [])
+    work_participants = config.get("work_participants", [])
+    work_domains = config.get("work_domains", [])
+
+    # 1. Check title patterns
+    for pattern in personal_title_patterns:
+        try:
+            if re.search(pattern, title_lower):
+                return "personal"
+        except re.error:
+            # Invalid regex — try as plain substring
+            if pattern.lower() in title_lower:
+                return "personal"
+
+    # 2. Check work participants (by name)
+    participant_names = [p.lower() for p in participants]
+    for work_person in work_participants:
+        if any(work_person.lower() in name for name in participant_names):
+            return "work"
+
+    # 3. Check work domains (by email)
     for participant in participants:
         participant_lower = participant.lower()
         for domain in work_domains:
             if domain.lower() in participant_lower:
                 return "work"
 
-    return "personal"
+    # 4. Check personal contacts — only if ALL participants match
+    if personal_contacts and participant_names:
+        all_personal = all(
+            any(contact.lower() in name for contact in personal_contacts)
+            for name in participant_names
+        )
+        if all_personal:
+            return "personal"
+
+    # 5. Default to work
+    return "work"
 
 
-def generate_tags(meeting_title):
-    """Generate tags based on meeting title keywords."""
-    tags = ["meeting"]
+def generate_tags(meeting_title, classification, work_tag=None):
+    """Generate tags based on meeting title keywords and classification."""
+    if classification == "personal":
+        tags = ["meeting", "personal"]
+    elif work_tag:
+        tags = ["meeting", work_tag]
+    else:
+        tags = ["meeting"]
+
     title_lower = meeting_title.lower()
 
     tag_keywords = {
@@ -218,6 +318,8 @@ def generate_tags(meeting_title):
         "one-on-one": ["1:1", "1-1", "<>"],
         "onboarding": ["onboarding", "graduation"],
         "implementation": ["implementation"],
+        "ai": ["ai", "automation"],
+        "therapy": ["therapy"],
     }
 
     for tag, keywords in tag_keywords.items():
@@ -284,6 +386,7 @@ def load_granola_cache(cache_path):
 
         if "cache" in raw_data:
             cache = raw_data["cache"]
+            # v3: cache is a JSON string
             if isinstance(cache, str):
                 actual_data = json.loads(cache)
             else:
@@ -311,18 +414,20 @@ def parse_meetings(cache_data):
             participants = []
             people = meeting_data.get("people")
             if isinstance(people, list):
+                # v3 format: list of person dicts
                 participants = [
                     person.get("name", "")
                     for person in people
                     if person.get("name")
                 ]
             elif isinstance(people, dict):
+                # v4 format: dict with attendees list
                 attendees = people.get("attendees", [])
                 for a in attendees:
                     if isinstance(a, dict) and a.get("name"):
                         participants.append(a["name"])
 
-            # Fallback: extract from google_calendar_event
+            # Fallback: extract attendees from google_calendar_event
             if not participants:
                 gce = meeting_data.get("google_calendar_event", {})
                 if isinstance(gce, dict):
@@ -430,9 +535,9 @@ def parse_notes(cache_data):
     documents = cache_data.get("documents", {})
     for doc_id, doc in documents.items():
         if doc_id in notes:
-            continue
+            continue  # already got from panels
         notes_md = doc.get("notes_markdown", "")
-        if notes_md and len(notes_md) > 50:
+        if notes_md and len(notes_md) > 50:  # skip tiny stubs
             notes[doc_id] = [{"title": "Notes", "content": notes_md}]
 
     return notes
@@ -492,7 +597,7 @@ def get_output_dir(base_dir, meeting_date, local_tz):
 
 
 def file_exists_anywhere(base_dir, filename):
-    """Check if file exists in base_dir (flat) or any subdirectory."""
+    """Check if file exists in base_dir (flat, legacy) or any subdirectory."""
     if (Path(base_dir) / filename).exists():
         return True
     for _ in Path(base_dir).rglob(filename):
@@ -545,7 +650,7 @@ def format_participants_frontmatter(participants):
 # Save functions
 # ============================================================================
 
-def save_transcript_to_file(meeting, transcript, base_dir, local_tz, classification):
+def save_transcript_to_file(meeting, transcript, base_dir, local_tz, classification, work_tag=None):
     """Save a meeting transcript as a markdown file."""
     try:
         output_path = get_output_dir(base_dir, meeting["date"], local_tz)
@@ -559,16 +664,18 @@ def save_transcript_to_file(meeting, transcript, base_dir, local_tz, classificat
             f"{create_safe_title(meeting['title'])}.md"
         )
 
+        # Check both legacy flat path and new year/month path
         if file_exists_anywhere(base_dir, filename):
             return False
 
-        tags = generate_tags(meeting["title"])
+        tags = generate_tags(meeting["title"], classification, work_tag)
         participant_links = (
             [f"[[{p}]]" for p in meeting["participants"]]
             if meeting["participants"]
             else []
         )
 
+        # Build frontmatter
         md = "---\n"
         md += f"date: {date_only}\n"
         md += f'time: "{local_date.strftime("%H:%M")}"\n'
@@ -581,6 +688,7 @@ def save_transcript_to_file(meeting, transcript, base_dir, local_tz, classificat
             md += "private: true\n"
         md += "---\n\n"
 
+        # Build content
         md += f"# {meeting['title']}\n\n"
         md += f"**Date:** {date_str}\n"
         if participant_links:
@@ -589,6 +697,7 @@ def save_transcript_to_file(meeting, transcript, base_dir, local_tz, classificat
             md += f"**Speakers:** {', '.join(transcript['speakers'])}\n"
         md += f"\n---\n\n## Transcript\n\n{transcript['content']}\n"
 
+        # Add cross-links
         md += build_related_links(meeting, local_tz, "transcript")
 
         if DRY_RUN:
@@ -607,7 +716,7 @@ def save_transcript_to_file(meeting, transcript, base_dir, local_tz, classificat
         return False
 
 
-def save_notes_to_file(meeting, notes_sections, base_dir, local_tz, classification):
+def save_notes_to_file(meeting, notes_sections, base_dir, local_tz, classification, work_tag=None):
     """Save AI-generated notes as a markdown file."""
     try:
         output_path = get_output_dir(base_dir, meeting["date"], local_tz)
@@ -620,7 +729,7 @@ def save_notes_to_file(meeting, notes_sections, base_dir, local_tz, classificati
         if file_exists_anywhere(base_dir, filename):
             return False
 
-        tags = generate_tags(meeting["title"])
+        tags = generate_tags(meeting["title"], classification, work_tag)
         if "notes" not in tags:
             tags.append("notes")
 
@@ -664,7 +773,7 @@ def save_notes_to_file(meeting, notes_sections, base_dir, local_tz, classificati
         return False
 
 
-def save_chat_to_file(meeting, chat_messages, base_dir, local_tz, classification):
+def save_chat_to_file(meeting, chat_messages, base_dir, local_tz, classification, work_tag=None):
     """Save AI chat conversation as a markdown file."""
     try:
         output_path = get_output_dir(base_dir, meeting["date"], local_tz)
@@ -677,7 +786,7 @@ def save_chat_to_file(meeting, chat_messages, base_dir, local_tz, classification
         if file_exists_anywhere(base_dir, filename):
             return False
 
-        tags = generate_tags(meeting["title"])
+        tags = generate_tags(meeting["title"], classification, work_tag)
         if "chat" not in tags:
             tags.append("chat")
 
@@ -729,7 +838,7 @@ def main():
 
     output_dir = config["output_dir"]
     personal_dir = config.get("personal_dir")
-    work_domains = config.get("work_domains", [])
+    work_tag = config.get("work_tag")
     local_tz = detect_timezone(config.get("timezone"))
 
     if DRY_RUN:
@@ -762,15 +871,22 @@ def main():
     )
 
     # Classify meetings
+    has_classification = bool(
+        config.get("personal_title_patterns")
+        or config.get("personal_contacts")
+        or config.get("work_participants")
+        or config.get("work_domains")
+    )
+
     classifications = {}
     personal_count = 0
     for meeting_id, meeting in meetings.items():
-        cls = classify_meeting(meeting["title"], meeting["participants"], work_domains)
+        cls = classify_meeting(meeting["title"], meeting["participants"], config)
         classifications[meeting_id] = cls
         if cls == "personal":
             personal_count += 1
 
-    if work_domains:
+    if has_classification:
         print(
             f"Classification: {len(meetings) - personal_count} work, "
             f"{personal_count} personal\n"
@@ -783,7 +899,7 @@ def main():
             cls = classifications[meeting_id]
             dest = personal_dir if (cls == "personal" and personal_dir) else output_dir
             if save_transcript_to_file(
-                meeting, transcripts[meeting_id], dest, local_tz, cls
+                meeting, transcripts[meeting_id], dest, local_tz, cls, work_tag
             ):
                 transcript_saved += 1
 
@@ -794,7 +910,7 @@ def main():
             cls = classifications[meeting_id]
             dest = personal_dir if (cls == "personal" and personal_dir) else output_dir
             if save_notes_to_file(
-                meeting, notes[meeting_id], dest, local_tz, cls
+                meeting, notes[meeting_id], dest, local_tz, cls, work_tag
             ):
                 notes_saved += 1
 
@@ -805,7 +921,7 @@ def main():
             cls = classifications[meeting_id]
             dest = personal_dir if (cls == "personal" and personal_dir) else output_dir
             if save_chat_to_file(
-                meeting, chats[meeting_id], dest, local_tz, cls
+                meeting, chats[meeting_id], dest, local_tz, cls, work_tag
             ):
                 chats_saved += 1
 
